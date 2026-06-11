@@ -1,0 +1,1259 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>飛彈排球 Missile Volleyball — 烏克蘭 vs 俄羅斯</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;background:#0e1118;min-height:100vh;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;}
+  canvas{border-radius:14px;box-shadow:0 18px 60px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.07);
+    width:min(96vw,900px);aspect-ratio:900/500;height:auto;}
+  .hint{color:#7e8aa0;font-size:12.5px;margin-top:12px;letter-spacing:.4px;text-align:center;line-height:1.7;}
+  .hint b{color:#c8d2e4;font-weight:600;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint">
+  <b>P1 澤倫斯基</b>：A / D 移動・W 跳・S 或 F 殺球　｜　<b>P2 普丁</b>：← / → 移動・↑ 跳・↓ 或 Enter 殺球<br>
+  Space 提早發球　・　P 暫停　・　M 靜音　・　R 重新開始　・　T 回標題<br>
+  線上對戰：用 <b>node server.js</b> 啟動後，標題按 3 → C 創房間，把 4 碼房號＋網址給朋友
+</div>
+<script>
+'use strict';
+/* ============================================================
+   飛彈排球 Missile Volleyball
+   致敬 pikachu-volleyball (gorisanson) 的物理手感
+   卡通諷刺版：澤倫斯基 vs 普丁，排球 = 飛彈，背景 = 城市輪播
+   ============================================================ */
+
+const W=900, H=500, GROUND=438;
+const NET={x:W/2, top:268, w:10};
+const BR=13;                 // 飛彈碰撞半徑
+const WIN_SCORE=11;          // 獲勝分數（想改成 15 就改這裡）
+const GRAV_B=0.32, GRAV_P=0.85, P_SPEED=5.2, JUMP_V=-15.5;
+
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+const DPR=Math.min(2, window.devicePixelRatio||1);
+cv.width=W*DPR; cv.height=H*DPR; ctx.scale(DPR,DPR);
+
+/* ---------------- 小工具 ---------------- */
+function rr(x,y,w,h,r){ // rounded rect path
+  r=Math.min(r,w/2,h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);     ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+function rnd(i){ const s=Math.sin(i*127.1+311.7)*43758.5453; return s-Math.floor(s); }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function shortAngle(d){ return ((d+Math.PI)%(Math.PI*2)+Math.PI*2)%(Math.PI*2)-Math.PI; }
+
+/* ---------------- 音效（WebAudio 合成，無素材） ---------------- */
+let AC=null, muted=false;
+function initAudio(){
+  if(!AC){ try{ AC=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
+  if(AC && AC.state==='suspended') AC.resume();
+}
+function tone(f,dur,type,vol,slideTo){
+  if(muted||!AC) return;
+  const o=AC.createOscillator(), g=AC.createGain(), t=AC.currentTime;
+  o.type=type||'square'; o.frequency.setValueAtTime(f,t);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30,slideTo),t+dur);
+  g.gain.setValueAtTime(vol||0.12,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(t); o.stop(t+dur+0.02);
+}
+function sfxHit(){ tone(260,0.07,'square',0.10); }
+function sfxSmash(){ tone(620,0.16,'sawtooth',0.14,110); }
+function sfxJump(){ tone(330,0.08,'sine',0.06,520); }
+function sfxServe(){ tone(880,0.10,'square',0.08); setTimeout(()=>tone(1047,0.12,'square',0.08),110); }
+function sfxNet(){ tone(150,0.06,'triangle',0.10); }
+function sfxBoom(){
+  if(muted||!AC) return;
+  const t=AC.currentTime, len=0.5, buf=AC.createBuffer(1,AC.sampleRate*len,AC.sampleRate);
+  const d=buf.getChannelData(0);
+  for(let i=0;i<d.length;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,2);
+  const src=AC.createBufferSource(); src.buffer=buf;
+  const f=AC.createBiquadFilter(); f.type='lowpass';
+  f.frequency.setValueAtTime(600,t); f.frequency.exponentialRampToValueAtTime(70,t+len);
+  const g=AC.createGain(); g.gain.setValueAtTime(0.5,t); g.gain.exponentialRampToValueAtTime(0.001,t+len);
+  src.connect(f); f.connect(g); g.connect(AC.destination); src.start(t);
+  tone(70,0.3,'sine',0.3,40);
+}
+function sfxScore(){ [523,659,784].forEach((f,i)=>setTimeout(()=>tone(f,0.10,'square',0.09),i*90)); }
+function sfxWin(){ [523,659,784,1047,784,1047].forEach((f,i)=>setTimeout(()=>tone(f,0.14,'square',0.10),i*130)); }
+
+/* ---------------- 輸入 ---------------- */
+const keys={}, pressedAt={};
+let frame=0, paused=false;
+addEventListener('keydown',e=>{
+  initAudio();
+  if(!keys[e.code]) pressedAt[e.code]=frame;
+  keys[e.code]=true;
+  if(!e.repeat) handleUI(e.code);
+  if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+});
+addEventListener('keyup',e=>keys[e.code]=false);
+addEventListener('blur',()=>{ for(const k in keys) keys[k]=false; });
+
+/* ---------------- 遊戲狀態 ---------------- */
+const game={
+  state:'title',      // title | serve | play | point | over
+  mode:1,             // 1 = 1P vs CPU, 2 = 2P
+  score:[0,0],
+  server:0,           // 0 = 左(澤), 1 = 右(普)
+  bg:0,
+  serveTimer:0, pointTimer:0, totalPoints:0,
+  winner:0, demoTimer:0, bgTimer:0, flash:0, online:false,
+};
+// 線上對戰狀態（host = 房主跑物理、guest = 收快照）
+const net={ mode:'off', ws:null, room:'', codeInput:'', notice:'', lastAction:'',
+  pendingReady:null, connected:false,
+  gIn:{l:0,r:0,j:0}, gSmashAt:-999, lastSnap:null, evBuf:[], evSeq:0, seen:0 };
+let shake=0;
+let particles=[], floaters=[], scorches=[];
+
+function makePlayer(side){
+  return {
+    side, x: side?740:160, y:GROUND, vy:0,
+    expr:'normal', exprT:0, swing:0, hitCd:0, walk:0, squash:1,
+    aiErr:0, aiSmashCd:0, aiJumpCd:0,
+    input:{left:0,right:0,jump:0,smashAt:-999},
+  };
+}
+const P1=makePlayer(0), P2=makePlayer(1);
+const ball={x:160,y:150,vx:0,vy:0,angle:-Math.PI/2,frozen:true,dead:false};
+
+window.game=game; window.ball=ball; window.P1=P1; window.P2=P2; window.net=net; // debug 用
+
+/* ---------------- 城市背景 ---------------- */
+const CITIES=[
+  {name:'基輔 Kyiv',       floor:'#9b8d78', line:'#fff6e6', draw:drawKyiv},
+  {name:'莫斯科 Moscow',   floor:'#e9edf4', line:'#c9d4e4', draw:drawMoscow},
+  {name:'哈爾科夫 Kharkiv',floor:'#8e939b', line:'#e8eaee', draw:drawKharkiv},
+  {name:'敖德薩 Odesa',    floor:'#e7cf9c', line:'#ffffff', draw:drawOdesa},
+  {name:'利沃夫 Lviv',     floor:'#9f8367', line:'#f3e8d8', draw:drawLviv},
+];
+
+function sky(c1,c2){
+  const g=ctx.createLinearGradient(0,0,0,GROUND);
+  g.addColorStop(0,c1); g.addColorStop(1,c2);
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,GROUND);
+}
+function sun(x,y,r,col){
+  const g=ctx.createRadialGradient(x,y,2,x,y,r*2.6);
+  g.addColorStop(0,col); g.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,y,r*2.6,0,7); ctx.fill();
+  ctx.fillStyle=col; ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.fill();
+}
+function cloud(x,y,s,a){
+  ctx.fillStyle='rgba(255,255,255,'+(a||0.85)+')';
+  ctx.beginPath();
+  ctx.arc(x,y,14*s,0,7); ctx.arc(x+16*s,y-7*s,11*s,0,7);
+  ctx.arc(x+32*s,y,13*s,0,7); ctx.arc(x+16*s,y+5*s,12*s,0,7);
+  ctx.fill();
+}
+function clouds(t,a){
+  for(let i=0;i<3;i++){
+    const x=((t*(0.18+i*0.07)+i*340)%(W+220))-160;
+    cloud(x, 60+i*38, 1+i*0.18, a);
+  }
+}
+function onionDome(x,baseY,r,col){ // 洋蔥頂
+  ctx.fillStyle=col;
+  ctx.beginPath();
+  ctx.moveTo(x-r,baseY);
+  ctx.bezierCurveTo(x-r*1.25,baseY-r*1.15, x-r*0.22,baseY-r*1.45, x,baseY-r*2.3);
+  ctx.bezierCurveTo(x+r*0.22,baseY-r*1.45, x+r*1.25,baseY-r*1.15, x+r,baseY);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='rgba(255,230,120,0.9)'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(x,baseY-r*2.3); ctx.lineTo(x,baseY-r*2.3-7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x-4,baseY-r*2.3-5); ctx.lineTo(x+4,baseY-r*2.3-5); ctx.stroke();
+}
+function blockRow(xs,baseY,col,seed){ // 一排剪影大樓 xs=[ [x,w,h], ... ]
+  ctx.fillStyle=col;
+  for(const [x,w,h] of xs) ctx.fillRect(x,baseY-h,w,h);
+  // 燈窗
+  let i=0;
+  for(const [x,w,h] of xs){
+    for(let wx=x+6; wx<x+w-8; wx+=14){
+      for(let wy=baseY-h+8; wy<baseY-12; wy+=18){
+        i++;
+        if(rnd(i+seed)>0.55){
+          ctx.fillStyle='rgba(255,220,130,'+(0.25+rnd(i*3+seed)*0.5)+')';
+          ctx.fillRect(wx,wy,6,8);
+        }
+      }
+    }
+  }
+}
+
+function drawKyiv(t){
+  sky('#7ec4f5','#ffe6a6');
+  sun(120,90,30,'#fff3c0'); clouds(t,0.9);
+  // 遠丘
+  ctx.fillStyle='#b9d3a8';
+  ctx.beginPath(); ctx.moveTo(0,GROUND);
+  ctx.quadraticCurveTo(200,330,430,GROUND-70); ctx.quadraticCurveTo(680,330,W,GROUND-50);
+  ctx.lineTo(W,GROUND); ctx.closePath(); ctx.fill();
+  // 遠樓
+  blockRow([[40,55,95],[130,46,70],[620,60,88],[820,52,72]],GROUND,'#8fa6b8',11);
+  // 聖索菲亞鐘樓（白塔金頂）
+  const bx=230;
+  ctx.fillStyle='#f7f3ea'; ctx.fillRect(bx-22,GROUND-150,44,150);
+  ctx.fillStyle='#eee6d4'; ctx.fillRect(bx-27,GROUND-160,54,14);
+  ctx.fillStyle='#3f7d4e'; ctx.fillRect(bx-25,GROUND-176,50,18);
+  onionDome(bx,GROUND-176,17,'#f4c531');
+  // 小教堂
+  ctx.fillStyle='#fdfaf2'; ctx.fillRect(620,GROUND-78,52,78);
+  onionDome(646,GROUND-78,13,'#f4c531');
+  // 栗子樹
+  for(const tx of [90,720,860]){
+    ctx.fillStyle='#6d5230'; ctx.fillRect(tx-3,GROUND-30,6,30);
+    ctx.fillStyle='#5e9c52';
+    ctx.beginPath(); ctx.arc(tx,GROUND-40,18,0,7); ctx.arc(tx-13,GROUND-28,12,0,7); ctx.arc(tx+13,GROUND-28,12,0,7); ctx.fill();
+  }
+}
+function drawMoscow(t){
+  sky('#4d4280','#ff9d6e');
+  sun(760,110,26,'#ffd9b8'); clouds(t,0.35);
+  // 遠樓剪影
+  blockRow([[30,60,80],[110,40,108],[640,55,70]],GROUND-58,'#5d5378',22);
+  // 聖巴索（彩色洋蔥頂群）
+  const sx=210;
+  ctx.fillStyle='#d8d2e2';
+  ctx.fillRect(sx-58,GROUND-118,116,60);
+  ctx.fillRect(sx-14,GROUND-168,28,60);
+  ctx.fillRect(sx-52,GROUND-140,22,40); ctx.fillRect(sx+30,GROUND-140,22,40);
+  onionDome(sx,GROUND-168,16,'#e84d3d');
+  onionDome(sx-41,GROUND-140,12,'#3fa66b');
+  onionDome(sx+41,GROUND-140,12,'#3d7fd9');
+  onionDome(sx-58+8,GROUND-118,10,'#f4b531');
+  onionDome(sx+58-8,GROUND-118,10,'#cf5fb0');
+  // 克里姆林圍牆 + 塔
+  ctx.fillStyle='#a8332e'; ctx.fillRect(420,GROUND-58,480,58);
+  for(let mx=424; mx<W; mx+=26){ ctx.fillRect(mx,GROUND-70,12,12); } // 燕尾雉堞
+  ctx.fillStyle='#8c2823'; ctx.fillRect(600,GROUND-150,46,150);
+  ctx.fillStyle='#7a221e';
+  ctx.beginPath(); ctx.moveTo(596,GROUND-150); ctx.lineTo(623,GROUND-205); ctx.lineTo(650,GROUND-150); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#ffd23f';
+  const st=623, sy=GROUND-214;
+  ctx.beginPath();
+  for(let i=0;i<10;i++){ const r=i%2?4:9, a=-Math.PI/2+i*Math.PI/5; ctx.lineTo(st+Math.cos(a)*r, sy+Math.sin(a)*r); }
+  ctx.closePath(); ctx.fill();
+  // 雪花
+  for(let i=0;i<26;i++){
+    const x=(rnd(i)*W+t*(0.3+rnd(i+9)*0.5))%W, y=(rnd(i+5)*GROUND+t*(0.6+rnd(i+3)))%GROUND;
+    ctx.fillStyle='rgba(255,255,255,0.8)'; ctx.fillRect(x,y,2.4,2.4);
+  }
+}
+function drawKharkiv(t){
+  sky('#7888a0','#d8cdb8');
+  clouds(t,0.5);
+  // Derzhprom 構成主義樓群（方塊 + 空橋）
+  ctx.fillStyle='#9aa3ad';
+  ctx.fillRect(60,GROUND-170,55,170); ctx.fillRect(150,GROUND-130,50,130); ctx.fillRect(235,GROUND-185,58,185);
+  ctx.fillRect(115,GROUND-95,35,12); ctx.fillRect(200,GROUND-110,35,12); // 空橋
+  ctx.fillStyle='rgba(40,50,60,0.5)';
+  for(let i=0;i<60;i++){
+    const bx=64+(i%3)*88+rnd(i)*40, by=GROUND-160+rnd(i+7)*140;
+    if(rnd(i+31)>0.5) ctx.fillRect(bx,by,5,8);
+  }
+  // 工廠 + 煙囪
+  ctx.fillStyle='#6f767e'; ctx.fillRect(640,GROUND-90,180,90);
+  ctx.fillStyle='#5d646c'; ctx.fillRect(680,GROUND-150,22,60); ctx.fillRect(760,GROUND-170,22,80);
+  ctx.fillStyle='#c44'; ctx.fillRect(680,GROUND-150,22,6); ctx.fillRect(760,GROUND-170,22,6);
+  for(const [cx0,cy0] of [[691,GROUND-152],[771,GROUND-172]]){
+    for(let i=0;i<4;i++){
+      const k=(t*0.02+i*0.8)%3.2;
+      ctx.fillStyle='rgba(220,220,225,'+(0.4-k*0.11)+')';
+      ctx.beginPath(); ctx.arc(cx0+Math.sin(t*0.03+i)*8, cy0-k*26, 7+k*7,0,7); ctx.fill();
+    }
+  }
+  // 公寓樓
+  blockRow([[380,70,120],[470,64,96],[850,46,110]],GROUND,'#7e858d',77);
+}
+function drawOdesa(t){
+  sky('#69c2f0','#bde8f7');
+  sun(700,80,30,'#fff6cf'); clouds(t,0.95);
+  // 海
+  const g=ctx.createLinearGradient(0,300,0,GROUND);
+  g.addColorStop(0,'#2f8fc9'); g.addColorStop(1,'#5fb4dd');
+  ctx.fillStyle=g; ctx.fillRect(0,300,W,GROUND-300);
+  ctx.strokeStyle='rgba(255,255,255,0.5)';
+  for(let i=0;i<12;i++){
+    const wx=(rnd(i)*W+t*0.8)%W, wy=312+rnd(i+4)*100;
+    ctx.beginPath(); ctx.moveTo(wx,wy); ctx.lineTo(wx+18,wy); ctx.stroke();
+  }
+  // 燈塔 + 船
+  ctx.fillStyle='#e8453c'; ctx.fillRect(60,250,16,52);
+  ctx.fillStyle='#fff'; ctx.fillRect(60,262,16,10); ctx.fillRect(60,282,16,10);
+  ctx.fillStyle='#333'; ctx.fillRect(57,244,22,8);
+  ctx.fillStyle='#5a6b7d';
+  ctx.beginPath(); ctx.moveTo(810,330); ctx.lineTo(880,330); ctx.lineTo(866,344); ctx.lineTo(824,344); ctx.closePath(); ctx.fill();
+  ctx.fillRect(838,316,10,14);
+  // 歌劇院（圓頂 + 柱）
+  ctx.fillStyle='#f3ead6'; ctx.fillRect(540,GROUND-96,200,96);
+  ctx.fillStyle='#9fd2c8';
+  ctx.beginPath(); ctx.arc(640,GROUND-96,62,Math.PI,0); ctx.fill();
+  ctx.fillStyle='#e6dbc0'; for(let i=0;i<6;i++) ctx.fillRect(558+i*30,GROUND-78,10,78);
+  // 海鷗
+  ctx.strokeStyle='#fff'; ctx.lineWidth=2.4;
+  for(let i=0;i<3;i++){
+    const gx=((t*1.1+i*260)%(W+120))-60, gy=110+i*34+Math.sin(t*0.05+i)*8;
+    ctx.beginPath(); ctx.arc(gx-6,gy,6,Math.PI*1.1,Math.PI*1.9);
+    ctx.arc(gx+6,gy,6,Math.PI*1.1,Math.PI*1.9); ctx.stroke();
+  }
+  // 棕櫚
+  ctx.fillStyle='#8a6b3f'; ctx.fillRect(120,GROUND-52,8,52);
+  ctx.strokeStyle='#4d9b4a'; ctx.lineWidth=5;
+  for(let i=0;i<5;i++){
+    const a=-Math.PI/2+(i-2)*0.5;
+    ctx.beginPath(); ctx.moveTo(124,GROUND-50);
+    ctx.quadraticCurveTo(124+Math.cos(a)*30,GROUND-50+Math.sin(a)*30-8, 124+Math.cos(a)*46,GROUND-50+Math.sin(a)*30+6);
+    ctx.stroke();
+  }
+}
+function drawLviv(t){
+  sky('#f2b56b','#f7e3c4');
+  sun(160,100,26,'#ffefc4'); clouds(t,0.7);
+  // 遠山
+  ctx.fillStyle='#c08e62';
+  ctx.beginPath(); ctx.moveTo(0,GROUND);
+  ctx.quadraticCurveTo(250,300,520,GROUND-60); ctx.quadraticCurveTo(740,320,W,GROUND-40);
+  ctx.lineTo(W,GROUND); ctx.closePath(); ctx.fill();
+  // 紅瓦老城排屋
+  const houses=[[40,70,88,'#e8d8b8'],[118,60,72,'#d8c8a8'],[600,72,92,'#e2d2b2'],[760,64,78,'#d4c4a4']];
+  for(const [hx,hw,hh,hc] of houses){
+    ctx.fillStyle=hc; ctx.fillRect(hx,GROUND-hh,hw,hh);
+    ctx.fillStyle='#b3442e';
+    ctx.beginPath(); ctx.moveTo(hx-6,GROUND-hh); ctx.lineTo(hx+hw/2,GROUND-hh-26); ctx.lineTo(hx+hw+6,GROUND-hh); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(90,60,30,0.55)';
+    for(let wx=hx+10;wx<hx+hw-10;wx+=20) ctx.fillRect(wx,GROUND-hh+16,9,12);
+  }
+  // 市政廳塔樓（Ratusha）
+  const rx=350;
+  ctx.fillStyle='#ead9ba'; ctx.fillRect(rx-20,GROUND-190,40,190);
+  ctx.fillStyle='#d9c69e'; ctx.fillRect(rx-26,GROUND-196,52,12);
+  ctx.fillStyle='#445'; ctx.beginPath(); ctx.arc(rx,GROUND-150,11,0,7); ctx.fill();
+  ctx.fillStyle='#f7f2e2'; ctx.beginPath(); ctx.arc(rx,GROUND-150,8,0,7); ctx.fill();
+  ctx.strokeStyle='#445'; ctx.lineWidth=1.6;
+  ctx.beginPath(); ctx.moveTo(rx,GROUND-150); ctx.lineTo(rx,GROUND-156); ctx.moveTo(rx,GROUND-150); ctx.lineTo(rx+4,GROUND-148); ctx.stroke();
+  ctx.fillStyle='#3f6e54';
+  ctx.beginPath(); ctx.moveTo(rx-24,GROUND-196); ctx.lineTo(rx,GROUND-232); ctx.lineTo(rx+24,GROUND-196); ctx.closePath(); ctx.fill();
+  // 教堂尖塔
+  for(const tx of [510,545]){
+    ctx.fillStyle='#e2d2b2'; ctx.fillRect(tx-8,GROUND-120,16,120);
+    ctx.fillStyle='#5d4a36';
+    ctx.beginPath(); ctx.moveTo(tx-10,GROUND-120); ctx.lineTo(tx,GROUND-156); ctx.lineTo(tx+10,GROUND-120); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='#ffd76e'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(tx,GROUND-156); ctx.lineTo(tx,GROUND-164);
+    ctx.moveTo(tx-3,GROUND-161); ctx.lineTo(tx+3,GROUND-161); ctx.stroke();
+  }
+}
+
+/* ---------------- 場地 / 網子 ---------------- */
+function drawCourt(){
+  const c=CITIES[game.bg];
+  ctx.fillStyle=c.floor; ctx.fillRect(0,GROUND,W,H-GROUND);
+  ctx.fillStyle='rgba(0,0,0,0.12)'; ctx.fillRect(0,GROUND,W,4);
+  ctx.fillStyle=c.line; ctx.fillRect(0,GROUND+8,W,3);
+  // 焦痕
+  for(const s of scorches){
+    ctx.fillStyle='rgba(30,24,20,'+s.a+')';
+    ctx.beginPath(); ctx.ellipse(s.x,GROUND+7,34,7,0,0,7); ctx.fill();
+  }
+}
+function drawNet(){
+  ctx.fillStyle='rgba(0,0,0,0.15)';
+  ctx.beginPath(); ctx.ellipse(NET.x,GROUND+6,16,5,0,0,7); ctx.fill();
+  ctx.fillStyle='#c7cfdb'; ctx.fillRect(NET.x-NET.w/2,NET.top,NET.w,GROUND-NET.top);
+  ctx.strokeStyle='rgba(45,55,75,0.55)'; ctx.lineWidth=1.5;
+  ctx.strokeRect(NET.x-NET.w/2,NET.top,NET.w,GROUND-NET.top);
+  ctx.strokeStyle='rgba(60,70,95,0.6)'; ctx.lineWidth=1.2;
+  for(let y=NET.top+10;y<GROUND;y+=14){
+    ctx.beginPath(); ctx.moveTo(NET.x-NET.w/2,y); ctx.lineTo(NET.x+NET.w/2,y); ctx.stroke();
+  }
+  ctx.fillStyle='#aab4c2';
+  ctx.beginPath(); ctx.arc(NET.x,NET.top,7,0,7); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(NET.x,NET.top,3.4,0,7); ctx.fill();
+  // 兩側小旗
+  flagUA(NET.x-46,NET.top-2,22,14); flagRU(NET.x+24,NET.top-2,22,14);
+}
+function flagUA(x,y,w,h){
+  rr(x,y,w,h,2); ctx.save(); ctx.clip();
+  ctx.fillStyle='#2f6fde'; ctx.fillRect(x,y,w,h/2);
+  ctx.fillStyle='#ffd23f'; ctx.fillRect(x,y+h/2,w,h/2);
+  ctx.restore();
+}
+function flagRU(x,y,w,h){
+  rr(x,y,w,h,2); ctx.save(); ctx.clip();
+  ctx.fillStyle='#f4f6f8'; ctx.fillRect(x,y,w,h/3);
+  ctx.fillStyle='#2f55ae'; ctx.fillRect(x,y+h/3,w,h/3);
+  ctx.fillStyle='#d23b3b'; ctx.fillRect(x,y+h*2/3,w,h/3);
+  ctx.restore();
+}
+
+/* ---------------- 角色（Q 版） ---------------- */
+function drawHead(who, expr, t){
+  // 原點 = 頭中心，半徑 26
+  const R=26;
+  // 臉
+  ctx.fillStyle = who===0 ? '#f2c79c' : '#f4d9bd';
+  ctx.beginPath(); ctx.arc(0,0,R,0,7); ctx.fill();
+  // 耳朵
+  ctx.beginPath(); ctx.arc(-R+1,2,5,0,7); ctx.arc(R-1,2,5,0,7); ctx.fill();
+
+  if(who===0){ // 澤倫斯基：深棕短髮 + 鬍渣
+    ctx.fillStyle='#4a3526';
+    ctx.beginPath();
+    ctx.arc(0,0,R+0.5,Math.PI*1.02,Math.PI*1.98);
+    ctx.lineTo(R-4,-9);
+    for(let i=0;i<5;i++){ ctx.arc(R-9-i*9.4,-8,5.2,-0.3,Math.PI*0.85); }
+    ctx.closePath(); ctx.fill();
+    // 鬍渣
+    ctx.fillStyle='rgba(74,53,38,0.38)';
+    ctx.beginPath();
+    ctx.arc(0,4,R-2,Math.PI*0.18,Math.PI*0.82);
+    ctx.arc(0,2,R-9,Math.PI*0.82,Math.PI*0.18,true);
+    ctx.closePath(); ctx.fill();
+  }else{ // 普丁：稀疏淺灰髮 + 高額頭
+    ctx.fillStyle='#cfc4ae';
+    ctx.beginPath(); ctx.arc(-R+6,-7,7.5,Math.PI*0.7,Math.PI*1.85); ctx.fill();
+    ctx.beginPath(); ctx.arc(R-6,-7,7.5,Math.PI*1.2,Math.PI*0.35); ctx.fill();
+    ctx.strokeStyle='rgba(190,178,152,0.95)'; ctx.lineWidth=2.4; ctx.lineCap='round';
+    for(let i=0;i<3;i++){
+      ctx.beginPath();
+      ctx.moveTo(-14,-R+6+i*2.6);
+      ctx.quadraticCurveTo(0,-R-1+i*2.6,14,-R+7+i*2.6);
+      ctx.stroke();
+    }
+  }
+  // 腮紅
+  ctx.fillStyle='rgba(255,120,120,0.25)';
+  ctx.beginPath(); ctx.ellipse(-13,9,5.5,3.6,0,0,7); ctx.ellipse(13,9,5.5,3.6,0,0,7); ctx.fill();
+
+  // 表情
+  ctx.fillStyle='#222'; ctx.strokeStyle='#222'; ctx.lineCap='round';
+  const ey=-2, ex=10;
+  if(expr==='smash'){
+    ctx.lineWidth=2.6;
+    ctx.beginPath(); ctx.moveTo(-ex-6,ey-8); ctx.lineTo(-ex+3,ey-4); ctx.moveTo(ex+6,ey-8); ctx.lineTo(ex-3,ey-4); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-ex,ey+2,3,0,7); ctx.arc(ex,ey+2,3,0,7); ctx.fill();
+    ctx.beginPath(); ctx.arc(0,12,5,0,Math.PI); ctx.fill(); // 吼
+  }else if(expr==='sad'){
+    ctx.lineWidth=2.2;
+    ctx.beginPath(); ctx.moveTo(-ex-5,ey-7); ctx.lineTo(-ex+3,ey-9); ctx.moveTo(ex+5,ey-7); ctx.lineTo(ex-3,ey-9); ctx.stroke();
+    ctx.beginPath(); ctx.arc(-ex,ey+1,2.6,0,7); ctx.arc(ex,ey+1,2.6,0,7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-6,14); ctx.quadraticCurveTo(0,10,6,14); ctx.stroke(); // 哭嘴
+    const td=(t%26)/26; // 眼淚
+    ctx.fillStyle='rgba(110,180,255,0.9)';
+    ctx.beginPath(); ctx.ellipse(-ex-7,ey+5+td*14,2.6,3.6,0,0,7); ctx.fill();
+  }else if(expr==='happy'){
+    ctx.lineWidth=2.6;
+    ctx.beginPath(); ctx.arc(-ex,ey,4.5,Math.PI*1.15,Math.PI*1.85); ctx.stroke();
+    ctx.beginPath(); ctx.arc(ex,ey,4.5,Math.PI*1.15,Math.PI*1.85); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0,9,6.5,0,Math.PI); ctx.fill();
+  }else{
+    if(who===1){ // 普丁瞇瞇眼
+      ctx.lineWidth=2.8;
+      ctx.beginPath(); ctx.moveTo(-ex-4,ey); ctx.lineTo(-ex+4,ey); ctx.moveTo(ex-4,ey); ctx.lineTo(ex+4,ey); ctx.stroke();
+    }else{
+      ctx.beginPath(); ctx.arc(-ex,ey,3.2,0,7); ctx.arc(ex,ey,3.2,0,7); ctx.fill();
+      ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(-ex+1,ey-1,1.1,0,7); ctx.arc(ex+1,ey-1,1.1,0,7); ctx.fill();
+      ctx.fillStyle='#222';
+    }
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(-4,10); ctx.quadraticCurveTo(0,12.5,4,10); ctx.stroke();
+  }
+}
+function drawArm(who,len,ang){
+  ctx.save(); ctx.rotate(ang);
+  ctx.strokeStyle = who===0 ? '#4f6033' : '#23262d';
+  ctx.lineWidth=9; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0,len); ctx.stroke();
+  ctx.fillStyle = who===0 ? '#f2c79c' : '#f4d9bd';
+  ctx.beginPath(); ctx.arc(0,len+2,5.4,0,7); ctx.fill();
+  ctx.restore();
+}
+function drawPlayer(p){
+  const who=p.side, face = who===0?1:-1;
+  // 影子
+  const hgt=GROUND-p.y;
+  ctx.fillStyle='rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(p.x,GROUND+6,Math.max(14,30-hgt*0.06),6,0,0,7); ctx.fill();
+
+  ctx.save();
+  ctx.translate(p.x,p.y);
+  ctx.scale(face*(2-p.squash),p.squash);
+
+  const airborne = p.y<GROUND-1;
+  const step = (!airborne && (p.input.left||p.input.right)) ? Math.sin(p.walk)*4 : 0;
+  // 腿
+  ctx.strokeStyle='#3a3d44'; ctx.lineWidth=8; ctx.lineCap='round';
+  if(airborne){
+    ctx.beginPath(); ctx.moveTo(-9,-22); ctx.lineTo(-13,-10); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9,-22); ctx.lineTo(13,-10); ctx.stroke();
+  }else{
+    ctx.beginPath(); ctx.moveTo(-9,-22); ctx.lineTo(-9,-step>0?-2-step:-2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9,-22); ctx.lineTo(9,step>0?-2-step:-2); ctx.stroke();
+  }
+  // 後手
+  ctx.save(); ctx.translate(-16,-58);
+  drawArm(who,18, airborne?2.6:0.5+Math.sin(p.walk)*0.15);
+  ctx.restore();
+  // 身體
+  if(who===0){ // 澤：橄欖綠 T
+    ctx.fillStyle='#5b6e3a'; rr(-21,-66,42,40,10); ctx.fill();
+    ctx.fillStyle='#ffd23f'; // 小三叉戟徽
+    ctx.beginPath(); ctx.moveTo(2,-58); ctx.lineTo(5,-50); ctx.lineTo(8,-58); ctx.lineTo(8,-52);
+    ctx.lineTo(5,-46); ctx.lineTo(2,-52); ctx.closePath(); ctx.fill();
+  }else{ // 普：黑西裝 + 紅領帶
+    ctx.fillStyle='#23262d'; rr(-21,-66,42,40,10); ctx.fill();
+    ctx.fillStyle='#f4f6f8';
+    ctx.beginPath(); ctx.moveTo(-7,-66); ctx.lineTo(0,-52); ctx.lineTo(7,-66); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#d23b3b';
+    ctx.beginPath(); ctx.moveTo(0,-58); ctx.lineTo(4,-50); ctx.lineTo(0,-36); ctx.lineTo(-4,-50); ctx.closePath(); ctx.fill();
+  }
+  // 頭
+  ctx.save(); ctx.translate(0,-88);
+  drawHead(who,p.expr,frame);
+  ctx.restore();
+  // 前手（揮擊）
+  const swingA = p.swing>0 ? (-2.4 + (12-p.swing)*0.16) : (airborne?-2.2:0.55-Math.sin(p.walk)*0.15);
+  ctx.save(); ctx.translate(15,-58);
+  drawArm(who,19,swingA);
+  ctx.restore();
+
+  ctx.restore();
+}
+
+/* ---------------- 飛彈 ---------------- */
+function drawMissile(x,y,angle,scale,flame){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(angle); ctx.scale(scale,scale);
+  if(flame>0.2){ // 噴焰
+    const fl=10+Math.random()*10*flame;
+    const g=ctx.createLinearGradient(-20-fl,0,-18,0);
+    g.addColorStop(0,'rgba(255,200,60,0)'); g.addColorStop(1,'#ff9b2b');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.moveTo(-19,-5); ctx.lineTo(-20-fl,0); ctx.lineTo(-19,5); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#ffd23f';
+    ctx.beginPath(); ctx.moveTo(-19,-2.6); ctx.lineTo(-20-fl*0.55,0); ctx.lineTo(-19,2.6); ctx.closePath(); ctx.fill();
+  }
+  // 尾翼
+  ctx.fillStyle='#d6453c';
+  ctx.beginPath(); ctx.moveTo(-12,-7); ctx.lineTo(-21,-13); ctx.lineTo(-17,-1); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-12,7); ctx.lineTo(-21,13); ctx.lineTo(-17,1); ctx.closePath(); ctx.fill();
+  // 彈體
+  ctx.fillStyle='#99a2a8'; rr(-19,-8,33,16,8); ctx.fill();
+  ctx.fillStyle='#7e878d'; ctx.fillRect(-8,-8,5,16);
+  // 鼻錐
+  ctx.fillStyle='#e8483f';
+  ctx.beginPath(); ctx.moveTo(13,-8);
+  ctx.quadraticCurveTo(26,-4,27,0); ctx.quadraticCurveTo(26,4,13,8);
+  ctx.closePath(); ctx.fill();
+  // 舷窗
+  ctx.fillStyle='#cfe8ff'; ctx.beginPath(); ctx.arc(2,0,3.6,0,7); ctx.fill();
+  ctx.strokeStyle='#5a6b7d'; ctx.lineWidth=1.4; ctx.stroke();
+  ctx.restore();
+}
+function drawBall(){
+  if(ball.dead) return;
+  const sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>14){ // 危險球紅光（致敬皮卡丘的電光殺球）
+    const g=ctx.createRadialGradient(ball.x,ball.y,4,ball.x,ball.y,46);
+    g.addColorStop(0,'rgba(255,120,40,0.45)'); g.addColorStop(1,'rgba(255,120,40,0)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(ball.x,ball.y,46,0,7); ctx.fill();
+  }
+  drawMissile(ball.x,ball.y,ball.angle,1, ball.frozen?0:Math.min(1,sp/8));
+}
+
+/* ---------------- 粒子 ---------------- */
+function spawnSmoke(){
+  const a=ball.angle;
+  particles.push({type:'smoke', x:ball.x-Math.cos(a)*22, y:ball.y-Math.sin(a)*22,
+    vx:(Math.random()-0.5)*0.6, vy:(Math.random()-0.5)*0.6-0.2,
+    life:0, max:34+Math.random()*16, size:4+Math.random()*3});
+}
+function explode(x,y){
+  shake=14; game.flash=0.5; sfxBoom();
+  scorches.push({x, a:0.5});
+  particles.push({type:'ring', x, y, life:0, max:26});
+  const cols=['#ffd23f','#ff9b2b','#ff5340','#fff1c4','#6e6259'];
+  for(let i=0;i<30;i++){
+    const a=Math.random()*Math.PI*2, s=2+Math.random()*7;
+    particles.push({type:'spark', x, y:y-4, vx:Math.cos(a)*s, vy:Math.sin(a)*s-3,
+      life:0, max:30+Math.random()*22, size:2.5+Math.random()*4, col:cols[i%cols.length]});
+  }
+  for(let i=0;i<10;i++){
+    particles.push({type:'smoke', x:x+(Math.random()-0.5)*30, y:y-6,
+      vx:(Math.random()-0.5)*1.4, vy:-0.6-Math.random()*1.2,
+      life:0, max:50+Math.random()*30, size:8+Math.random()*8});
+  }
+}
+function spawnConfetti(side){
+  const cols = side===0 ? ['#2f6fde','#ffd23f','#fff'] : ['#f4f6f8','#2f55ae','#d23b3b'];
+  for(let i=0;i<110;i++){
+    particles.push({type:'conf', x:Math.random()*W, y:-20-Math.random()*220,
+      vx:(Math.random()-0.5)*1.6, vy:1+Math.random()*1.8,
+      life:0, max:300, size:3+Math.random()*4, col:cols[i%3], ph:Math.random()*7});
+  }
+}
+function updateParticles(){
+  for(const p of particles){
+    p.life++;
+    if(p.type==='spark'){ p.vy+=0.28; p.vx*=0.97; p.x+=p.vx; p.y+=p.vy; if(p.y>GROUND+4){p.y=GROUND+4;p.vy*=-0.4;} }
+    else if(p.type==='smoke'){ p.x+=p.vx; p.y+=p.vy; p.size+=0.16; }
+    else if(p.type==='conf'){ p.x+=p.vx+Math.sin(p.life*0.1+p.ph)*1.2; p.y+=p.vy; if(p.y>GROUND+30)p.life=p.max; }
+  }
+  particles=particles.filter(p=>p.life<p.max);
+  for(const f of floaters){ f.y-=0.8; f.life++; }
+  floaters=floaters.filter(f=>f.life<70);
+}
+function drawParticles(layer){
+  for(const p of particles){
+    const k=1-p.life/p.max;
+    if(layer==='back' && p.type==='smoke'){
+      ctx.fillStyle='rgba(190,190,196,'+(0.34*k)+')';
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.size,0,7); ctx.fill();
+    }else if(layer==='front'){
+      if(p.type==='spark'){
+        ctx.fillStyle=p.col; ctx.globalAlpha=Math.min(1,k*1.6);
+        ctx.beginPath(); ctx.arc(p.x,p.y,p.size*k+0.8,0,7); ctx.fill();
+        ctx.globalAlpha=1;
+      }else if(p.type==='ring'){
+        ctx.strokeStyle='rgba(255,210,120,'+(0.8*k)+')'; ctx.lineWidth=5*k+1;
+        ctx.beginPath(); ctx.arc(p.x,p.y-6,6+p.life*4.2,0,7); ctx.stroke();
+      }else if(p.type==='conf'){
+        ctx.fillStyle=p.col;
+        ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.life*0.12+p.ph);
+        ctx.fillRect(-p.size/2,-p.size/2,p.size,p.size*0.7); ctx.restore();
+      }
+    }
+  }
+  if(layer==='front'){
+    for(const f of floaters){
+      ctx.globalAlpha=1-f.life/70;
+      ctx.font='bold 30px "Noto Sans TC",sans-serif';
+      ctx.textAlign='center'; ctx.fillStyle=f.col;
+      ctx.strokeStyle='rgba(0,0,0,0.5)'; ctx.lineWidth=4;
+      ctx.strokeText(f.text,f.x,f.y); ctx.fillText(f.text,f.x,f.y);
+      ctx.globalAlpha=1;
+    }
+  }
+}
+
+/* ---------------- 物理 ---------------- */
+function humanControlled(p){
+  if(game.state==='title') return false;
+  return game.mode===2 || p.side===0;
+}
+function readInputs(){
+  if(game.state.startsWith('lobby')){
+    for(const p of [P1,P2]){ p.input.left=0; p.input.right=0; p.input.jump=0; }
+    return;
+  }
+  if(net.mode==='host'){ // 線上：P1 = 本機（兩套按鍵皆可），P2 = 遠端輸入
+    P1.input.left =(keys.KeyA||keys.ArrowLeft)?1:0;
+    P1.input.right=(keys.KeyD||keys.ArrowRight)?1:0;
+    P1.input.jump =(keys.KeyW||keys.ArrowUp)?1:0;
+    P1.input.smashAt=Math.max(pressedAt.KeyS??-999,pressedAt.KeyF??-999,pressedAt.ArrowDown??-999,pressedAt.Enter??-999);
+    P2.input.left=net.gIn.l; P2.input.right=net.gIn.r; P2.input.jump=net.gIn.j;
+    P2.input.smashAt=net.gSmashAt;
+    return;
+  }
+  for(const p of [P1,P2]){
+    if(humanControlled(p)){
+      const m = p.side===0
+        ? {l:'KeyA',r:'KeyD',j:'KeyW',s:['KeyS','KeyF']}
+        : {l:'ArrowLeft',r:'ArrowRight',j:'ArrowUp',s:['ArrowDown','Enter']};
+      p.input.left = keys[m.l]?1:0;
+      p.input.right= keys[m.r]?1:0;
+      p.input.jump = keys[m.j]?1:0;
+      p.input.smashAt = Math.max(...m.s.map(c=>pressedAt[c]??-999));
+    }else cpu(p);
+  }
+}
+function updatePlayer(p){
+  const dir=p.input.right-p.input.left;
+  p.x+=dir*P_SPEED;
+  if(p.side===0) p.x=clamp(p.x,34,NET.x-NET.w/2-26);
+  else           p.x=clamp(p.x,NET.x+NET.w/2+26,W-34);
+  if(dir!==0 && p.y>=GROUND) p.walk+=0.32;
+
+  if(p.input.jump && p.y>=GROUND){ p.vy=JUMP_V; p.squash=1.14; sfxJump(); }
+  p.vy+=GRAV_P; p.y+=p.vy;
+  if(p.y>GROUND){
+    if(p.vy>6) p.squash=0.8;
+    p.y=GROUND; p.vy=0;
+  }
+  p.squash+=(1-p.squash)*0.18;
+  if(p.swing>0)p.swing--;
+  if(p.hitCd>0)p.hitCd--;
+  if(p.exprT>0){ p.exprT--; if(p.exprT===0) p.expr='normal'; }
+}
+function updateBall(){
+  if(ball.frozen||ball.dead) return null;
+  ball.vy+=GRAV_B;
+  ball.x+=ball.vx; ball.y+=ball.vy;
+  // 牆 / 天花板
+  if(ball.x<BR){ ball.x=BR; ball.vx=Math.abs(ball.vx); }
+  if(ball.x>W-BR){ ball.x=W-BR; ball.vx=-Math.abs(ball.vx); }
+  if(ball.y<BR+2){ ball.y=BR+2; ball.vy=Math.abs(ball.vy); }
+  // 網柱側面
+  if(Math.abs(ball.x-NET.x)<NET.w/2+BR && ball.y>NET.top+4){
+    if(ball.vx>0) ball.x=NET.x-NET.w/2-BR; else ball.x=NET.x+NET.w/2+BR;
+    ball.vx=-ball.vx*0.85; sfxNet();
+  }
+  // 網頂圓頭
+  const dx=ball.x-NET.x, dy=ball.y-NET.top, d=Math.hypot(dx,dy);
+  if(d<BR+7){
+    const nx=dx/(d||1), ny=dy/(d||1);
+    ball.x=NET.x+nx*(BR+7); ball.y=NET.top+ny*(BR+7);
+    const dot=ball.vx*nx+ball.vy*ny;
+    if(dot<0){
+      ball.vx-=2*dot*nx; ball.vy-=2*dot*ny;
+      ball.vx=ball.vx*0.85+(ball.x<NET.x?-0.6:0.6); ball.vy*=0.85;
+      sfxNet();
+    }
+  }
+  // 限速
+  const sp=Math.hypot(ball.vx,ball.vy);
+  if(sp>21){ ball.vx*=21/sp; ball.vy*=21/sp; }
+  // 角度 / 尾煙
+  const target=Math.atan2(ball.vy,ball.vx);
+  ball.angle+=shortAngle(target-ball.angle)*0.25;
+  if(frame%2===0 && sp>3.5) spawnSmoke();
+  // 落地
+  if(ball.y>=GROUND-BR){ return ball.x; }
+  return null;
+}
+function collidePlayer(p){
+  if(ball.frozen||ball.dead||p.hitCd>0) return;
+  const cx=p.x, cy=p.y-60, R=44+BR;
+  const dx=ball.x-cx, dy=ball.y-cy;
+  if(dx*dx+dy*dy>R*R) return;
+  const d=Math.hypot(dx,dy)||1, nx=dx/d, ny=dy/d;
+  ball.x=cx+nx*R; ball.y=cy+ny*R;
+  const dirOpp = p.side===0?1:-1;
+  const smashActive = (frame-p.input.smashAt)<8;
+  if(smashActive){
+    const airborneHigh = p.y<GROUND-40 && ball.y<300;
+    ball.vx=dirOpp*16;
+    ball.vy= airborneHigh ? 11 : -9;
+    p.expr='smash'; p.exprT=16; shake=Math.max(shake,5);
+    sfxSmash(); emitEv('smash');
+  }else{
+    const sp=11;
+    ball.vx=nx*sp*0.85+dirOpp*2.2;
+    ball.vy=Math.min(ny*sp-4,-5);
+    sfxHit(); emitEv('hit');
+  }
+  p.swing=12; p.hitCd=12;
+}
+
+/* ---------------- CPU AI ---------------- */
+function predictLandX(){
+  let x=ball.x,y=ball.y,vx=ball.vx,vy=ball.vy;
+  for(let i=0;i<220;i++){
+    vy+=GRAV_B; x+=vx; y+=vy;
+    if(x<BR){x=BR;vx=-vx;} if(x>W-BR){x=W-BR;vx=-vx;}
+    if(Math.abs(x-NET.x)<BR+6 && y>NET.top){ vx=-vx*0.85; x+=vx>0?9:-9; }
+    if(y>=GROUND-BR) return x;
+  }
+  return x;
+}
+function cpu(p){
+  const i=p.input;
+  i.left=0;i.right=0;i.jump=0;
+  const onRight=p.side===1;
+  if(frame%40===0) p.aiErr=(Math.random()-0.5)*34;
+  if(p.aiSmashCd>0)p.aiSmashCd--;
+  if(p.aiJumpCd>0)p.aiJumpCd--;
+
+  let tx;
+  if(ball.dead){ tx=onRight?700:200; }
+  else if(ball.frozen){
+    tx = (game.server===p.side) ? ball.x+(onRight?14:-14) : (onRight?690:210);
+  }else{
+    const mine = onRight ? (ball.x>NET.x-60||ball.vx>2) : (ball.x<NET.x+60||ball.vx<-2);
+    tx = mine ? predictLandX()+(onRight?10:-10)+p.aiErr : (onRight?690:210);
+  }
+  tx = onRight ? clamp(tx,NET.x+40,W-40) : clamp(tx,40,NET.x-40);
+  if(p.x<tx-7)i.right=1; else if(p.x>tx+7)i.left=1;
+
+  if(!ball.frozen && !ball.dead){
+    const hd=Math.abs(ball.x-p.x);
+    if(p.y>=GROUND && p.aiJumpCd===0 && hd<78 && ball.y<p.y-95 && ball.y>70 && ball.vy>-1){
+      i.jump=1; p.aiJumpCd=24;
+    }
+    const dx=ball.x-p.x, dy=ball.y-(p.y-60);
+    if(p.aiSmashCd===0 && dx*dx+dy*dy<64*64 && Math.random()<0.45){
+      i.smashAt=frame; p.aiSmashCd=30;
+    }
+  }
+}
+
+/* ---------------- 線上對戰 netcode ----------------
+   host-authoritative：房主跑完整物理，30Hz 廣播快照；
+   guest 只送輸入（30Hz + 殺球即時送），用 lerp 平滑套用快照。 */
+// 若 index.html 放在純靜態空間（GitHub Pages / itch.io），把 WS_SERVER 填成
+// 你的中繼伺服器位址，例如 'wss://missile-volleyball.onrender.com'；
+// 留空 = 連回提供本頁面的同一個 server。也可用網址參數 ?ws=wss://... 臨時覆蓋。
+const WS_SERVER='';
+function wsURL(){
+  const q=new URLSearchParams(location.search).get('ws');
+  if(q) return q;
+  if(WS_SERVER) return WS_SERVER;
+  return (location.protocol==='https:'?'wss://':'ws://')+location.host;
+}
+function netOpen(onReady){
+  if(net.ws && net.ws.readyState===1){ onReady(); return; }
+  if(net.ws && net.ws.readyState===0){ net.pendingReady=onReady; return; }
+  let ws;
+  try{ ws=new WebSocket(wsURL()); }
+  catch(e){ net.notice='無法建立連線（請用 node server.js 啟動）'; game.state='lobby'; return; }
+  net.ws=ws; net.pendingReady=onReady;
+  ws.onopen=()=>{ net.connected=true; const f=net.pendingReady; net.pendingReady=null; if(f)f(); };
+  ws.onmessage=ev=>{ let m; try{ m=JSON.parse(ev.data); }catch(e){ return; } onNet(m); };
+  ws.onclose=()=>{
+    net.connected=false; net.ws=null;
+    if(net.mode!=='off') netReset('連線中斷');
+    else if(game.state.startsWith('lobby')){
+      net.notice='連不上 server：線上對戰需要用「node server.js」啟動（純靜態伺服器不支援）';
+      game.state='lobby';
+    }
+  };
+}
+function wsSend(o){ if(net.ws && net.ws.readyState===1) net.ws.send(JSON.stringify(o)); }
+function netSend(o){ wsSend({t:'data', d:o}); }
+function onNet(m){
+  if(m.t==='created'){
+    if(game.state==='lobby-connecting'){ net.room=m.room; game.state='lobby-wait'; }
+    else wsSend({t:'leave'});
+  }else if(m.t==='joined'){
+    if(game.state==='lobby-connecting'){ net.room=m.room; startOnlineMatch(false); }
+    else wsSend({t:'leave'});
+  }else if(m.t==='peer-joined'){
+    startOnlineMatch(true);
+  }else if(m.t==='err'){
+    net.notice=m.msg||'發生錯誤';
+    if(game.state==='lobby-connecting') game.state=(net.lastAction==='join')?'lobby-code':'lobby';
+  }else if(m.t==='peer-left'){
+    if(net.mode!=='off') netReset('對手已離開');
+  }else if(m.t==='data'){
+    onPeerData(m.d||{});
+  }
+}
+function onPeerData(d){
+  if(net.mode==='host'){
+    if(d.t==='in'){ net.gIn={l:d.l|0, r:d.r|0, j:d.j|0}; }
+    else if(d.t==='smash'){ net.gSmashAt=frame; }
+    else if(d.t==='rematch'){ if(game.state==='over') startOnlineMatch(true); }
+  }else if(net.mode==='guest'){
+    if(d.t==='snap') net.lastSnap=d;
+  }
+}
+function emitEv(type,x){ if(net.mode==='host') net.evBuf.push({n:++net.evSeq, e:type, x}); }
+function sendSnap(){
+  netSend({t:'snap',
+    a:[Math.round(P1.x),Math.round(P1.y),P1.expr,P1.swing],
+    b:[Math.round(P2.x),Math.round(P2.y),P2.expr,P2.swing],
+    k:[+ball.x.toFixed(1),+ball.y.toFixed(1),+ball.vx.toFixed(2),+ball.vy.toFixed(2),
+       +ball.angle.toFixed(2),ball.frozen?1:0,ball.dead?1:0],
+    s:game.score, st:game.state, bg:game.bg, sv:game.server, w:game.winner,
+    ev:net.evBuf});
+  net.evBuf=[];
+}
+function netEvent(e){
+  if(e.e==='hit') sfxHit();
+  else if(e.e==='smash'){ sfxSmash(); shake=Math.max(shake,5); }
+  else if(e.e==='boom') explode(e.x,GROUND-6);
+  else if(e.e==='serve') sfxServe();
+  else if(e.e==='score'){
+    sfxScore();
+    floaters.push({text:'+1', x:e.x===0?230:670, y:190, col:e.x===0?'#ffd23f':'#ff8a8a', life:0});
+  }else if(e.e==='win'){ sfxWin(); spawnConfetti(e.x); }
+}
+function applySnap(d){
+  const lp=(p,a)=>{
+    const dx=a[0]-p.x;
+    if(Math.abs(dx)>1.2 && p.y>=GROUND-1) p.walk+=0.32;
+    p.input.right=dx>1.2?1:0; p.input.left=dx<-1.2?1:0; // 腿部動畫用
+    if(Math.abs(dx)>110) p.x=a[0]; else p.x+=dx*0.5;
+    if(Math.abs(a[1]-p.y)>110) p.y=a[1]; else p.y+=(a[1]-p.y)*0.5;
+    p.expr=a[2]||'normal';
+    if(a[3]>p.swing) p.swing=a[3];
+  };
+  lp(P1,d.a); lp(P2,d.b);
+  const k=d.k;
+  if(Math.abs(ball.x-k[0])>130 || Math.abs(ball.y-k[1])>130){ ball.x=k[0]; ball.y=k[1]; }
+  else{ ball.x+=(k[0]-ball.x)*0.55; ball.y+=(k[1]-ball.y)*0.55; }
+  ball.vx=k[2]; ball.vy=k[3]; ball.angle=k[4]; ball.frozen=!!k[5]; ball.dead=!!k[6];
+  if(d.st==='serve' && game.state!=='serve'){ particles=[]; floaters=[]; scorches=[]; }
+  if(game.bg!==d.bg){ game.bg=d.bg; scorches=[]; }
+  game.score=d.s; game.state=d.st; game.server=d.sv; game.winner=d.w;
+  for(const e of d.ev||[]){ if(e.n>net.seen){ net.seen=e.n; netEvent(e); } }
+}
+function guestStep(){
+  if(frame%2===0){
+    const l=(keys.KeyA||keys.ArrowLeft)?1:0, r=(keys.KeyD||keys.ArrowRight)?1:0, j=(keys.KeyW||keys.ArrowUp)?1:0;
+    netSend({t:'in', l, r, j});
+  }
+  if(net.lastSnap) applySnap(net.lastSnap);
+  if(!ball.frozen && !ball.dead){
+    const sp=Math.hypot(ball.vx,ball.vy);
+    if(frame%2===0 && sp>3.5) spawnSmoke();
+  }
+  for(const p of [P1,P2]){ if(p.swing>0)p.swing--; p.squash+=(1-p.squash)*0.18; }
+  updateParticles();
+}
+function startOnlineMatch(isHost){
+  net.mode=isHost?'host':'guest';
+  net.gIn={l:0,r:0,j:0}; net.gSmashAt=-999; net.lastSnap=null;
+  net.evBuf=[]; net.evSeq=0; net.seen=0;
+  game.online=true; game.mode=2;
+  game.score=[0,0]; game.totalPoints=0; game.server=0; game.bg=0; game.winner=0;
+  particles=[]; floaters=[]; paused=false;
+  resetRound(); game.state='serve';
+  if(isHost){ sfxServe(); emitEv('serve'); }
+}
+function netReset(msg){
+  net.mode='off'; net.room=''; net.lastSnap=null;
+  net.gIn={l:0,r:0,j:0}; net.gSmashAt=-999;
+  game.online=false;
+  if(msg) net.notice=msg;
+  game.state='title'; game.score=[0,0]; game.bg=0; game.winner=0;
+  resetRound(); particles=[]; floaters=[]; paused=false;
+}
+
+/* ---------------- 回合流程 ---------------- */
+function resetRound(){
+  P1.x=160;P1.y=GROUND;P1.vy=0;P1.expr='normal';P1.exprT=0;
+  P2.x=740;P2.y=GROUND;P2.vy=0;P2.expr='normal';P2.exprT=0;
+  ball.dead=false; ball.frozen=true;
+  ball.x = game.server===0?160:740;
+  ball.y = 150; ball.vx=0; ball.vy=0; ball.angle=-Math.PI/2;
+  scorches=[];
+  game.serveTimer=0;
+}
+function startMatch(mode){
+  game.online=false; net.mode='off';
+  game.mode=mode; game.score=[0,0]; game.totalPoints=0;
+  game.server=0; game.bg=0; particles=[]; floaters=[];
+  resetRound(); game.state='serve'; sfxServe();
+}
+function scorePoint(landX){
+  const winner = landX<NET.x ? 1 : 0;
+  explode(landX,GROUND-6);
+  emitEv('boom',landX);
+  ball.dead=true;
+  if(game.state!=='title'){
+    game.score[winner]++; game.totalPoints++;
+    game.server=winner;
+    const wp=winner===0?P1:P2, lp=winner===0?P2:P1;
+    wp.expr='happy'; wp.exprT=80; lp.expr='sad'; lp.exprT=80;
+    floaters.push({text:'+1', x:winner===0?230:670, y:190,
+      col:winner===0?'#ffd23f':'#ff8a8a', life:0});
+    game.state='point'; game.pointTimer=75;
+    sfxScore(); emitEv('score',winner);
+  }else{
+    game.demoTimer=50;
+  }
+}
+function endOrNext(){
+  const s=game.score;
+  if(s[0]>=WIN_SCORE||s[1]>=WIN_SCORE){
+    game.winner = s[0]>s[1]?0:1;
+    game.state='over';
+    spawnConfetti(game.winner);
+    (game.winner===0?P1:P2).expr='happy';
+    (game.winner===0?P2:P1).expr='sad';
+    P1.exprT=99999;P2.exprT=99999;
+    sfxWin(); emitEv('win',game.winner);
+  }else{
+    game.bg=game.totalPoints%CITIES.length;
+    resetRound(); game.state='serve'; sfxServe(); emitEv('serve');
+  }
+}
+
+/* ---------------- UI 操作 ---------------- */
+function handleUI(code){
+  if(code==='KeyM'){ muted=!muted; return; }
+  if(code==='KeyP' && !game.online && game.state!=='title' && !game.state.startsWith('lobby')){ paused=!paused; return; }
+  // guest 殺球即時送出（降低延遲）
+  if(net.mode==='guest' && (code==='KeyS'||code==='KeyF'||code==='ArrowDown'||code==='Enter')
+     && (game.state==='serve'||game.state==='play')){ netSend({t:'smash'}); return; }
+
+  if(game.state==='title'){
+    if(code==='Digit1'||code==='Numpad1') startMatch(1);
+    else if(code==='Digit2'||code==='Numpad2') startMatch(2);
+    else if(code==='Digit3'||code==='Numpad3'){ game.state='lobby'; net.notice=''; }
+  }else if(game.state==='lobby'){
+    if(code==='KeyC'){ net.lastAction='create'; net.notice=''; game.state='lobby-connecting'; netOpen(()=>wsSend({t:'create'})); }
+    else if(code==='KeyJ'){ net.lastAction='join'; net.notice=''; net.codeInput=''; game.state='lobby-code'; }
+    else if(code==='Escape') game.state='title';
+  }else if(game.state==='lobby-code'){
+    if(code==='Escape') game.state='lobby';
+    else if(code==='Backspace') net.codeInput=net.codeInput.slice(0,-1);
+    else if(code==='Enter' && net.codeInput.length===4){
+      game.state='lobby-connecting';
+      netOpen(()=>wsSend({t:'join', room:net.codeInput}));
+    }
+    else if(/^Key[A-Z]$/.test(code) && net.codeInput.length<4) net.codeInput+=code.slice(3);
+    else if(/^Digit[0-9]$/.test(code) && net.codeInput.length<4) net.codeInput+=code.slice(5);
+  }else if(game.state==='lobby-wait'||game.state==='lobby-connecting'){
+    if(code==='Escape'){ wsSend({t:'leave'}); net.room=''; game.state='lobby'; }
+  }else if(game.state==='over'){
+    if(code==='KeyR'){
+      if(net.mode==='host') startOnlineMatch(true);
+      else if(net.mode==='guest') netSend({t:'rematch'});
+      else startMatch(game.mode);
+    }else if(code==='KeyT'){
+      if(net.mode!=='off'){ wsSend({t:'leave'}); netReset(''); }
+      else{ game.state='title'; game.score=[0,0]; game.bg=0; resetRound(); particles=[]; }
+    }
+  }else if(game.state==='serve' && code==='Space' && net.mode!=='guest'){
+    game.serveTimer=999;
+  }
+}
+
+/* ---------------- 主更新 ---------------- */
+function step(){
+  frame++;
+  if(paused) return;
+  if(net.mode==='guest'){ guestStep(); return; }
+  readInputs();
+  updatePlayer(P1); updatePlayer(P2);
+  updateParticles();
+
+  if(game.state==='title'){
+    // 標題畫面背後跑 CPU 對打 demo
+    game.bgTimer++;
+    if(game.bgTimer>700){ game.bgTimer=0; game.bg=(game.bg+1)%CITIES.length; scorches=[]; }
+    if(ball.dead){
+      if(--game.demoTimer<=0){ game.server=Math.random()<0.5?0:1; resetRound(); }
+    }else if(ball.frozen){
+      ball.y=150+Math.sin(frame*0.09)*7;
+      if(++game.serveTimer>50) ball.frozen=false;
+    }else{
+      collidePlayer(P1); collidePlayer(P2);
+      const land=updateBall();
+      if(land!==null) scorePoint(land);
+    }
+    return;
+  }
+  if(game.state==='serve'){
+    ball.y=150+Math.sin(frame*0.09)*7;
+    if(++game.serveTimer>50){ ball.frozen=false; game.state='play'; }
+  }else if(game.state==='play'){
+    collidePlayer(P1); collidePlayer(P2);
+    const land=updateBall();
+    if(land!==null) scorePoint(land);
+  }else if(game.state==='point'){
+    if(--game.pointTimer<=0) endOrNext();
+  }else if(game.state==='over'){
+    const wp=game.winner===0?P1:P2;
+    if(wp.y>=GROUND) wp.vy=-9; // 勝者開心彈跳
+    if(particles.filter(p=>p.type==='conf').length<40 && frame%30===0) spawnConfetti(game.winner);
+  }
+  if(net.mode==='host' && frame%2===0) sendSnap();
+}
+
+/* ---------------- HUD / 畫面 ---------------- */
+function drawHUD(){
+  ctx.save();
+  // 計分板
+  const bw=300, bx=W/2-bw/2;
+  ctx.fillStyle='rgba(14,18,28,0.72)'; rr(bx,10,bw,56,14); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.14)'; ctx.lineWidth=1; rr(bx,10,bw,56,14); ctx.stroke();
+  flagUA(bx+14,20,30,20); flagRU(bx+bw-44,20,30,20);
+  ctx.fillStyle='#cfd8e8'; ctx.font='11px "Noto Sans TC",sans-serif'; ctx.textAlign='center';
+  ctx.fillText('澤倫斯基',bx+29,55); ctx.fillText('普丁',bx+bw-29,55);
+  ctx.fillStyle='#fff'; ctx.font='bold 30px "Noto Sans TC",sans-serif';
+  ctx.fillText(game.score[0]+'  :  '+game.score[1], W/2, 44);
+  // 發球指示
+  ctx.fillStyle='#ffd23f'; ctx.font='10px sans-serif';
+  ctx.fillText('●', game.server===0?bx+60:bx+bw-60, 34);
+  // 城市標籤
+  const cn=CITIES[game.bg].name;
+  ctx.font='12.5px "Noto Sans TC",sans-serif';
+  const tw=ctx.measureText('📍 '+cn).width+20;
+  ctx.fillStyle='rgba(14,18,28,0.6)'; rr(W-tw-12,H-32,tw,22,11); ctx.fill();
+  ctx.fillStyle='#e8ecf4'; ctx.textAlign='left';
+  ctx.fillText('📍 '+cn, W-tw-2, H-16);
+  // 模式
+  ctx.fillStyle='rgba(232,236,244,0.55)'; ctx.font='11px sans-serif';
+  ctx.fillText(game.online
+    ? ('線上對戰・'+(net.mode==='host'?'你是澤倫斯基（左）':'你是普丁（右）')+'・房號 '+net.room)
+    : (game.mode===1?'1P vs CPU':'2P 對戰'),14,H-16);
+  ctx.fillText('先得 '+WIN_SCORE+' 分獲勝',14,H-32);
+  if(muted){ ctx.textAlign='right'; ctx.fillText('🔇',W-14,24); }
+  ctx.restore();
+}
+function drawServeHint(){
+  const sx = game.server===0?P1.x:P2.x;
+  const sy = (game.server===0?P1.y:P2.y)-138+Math.sin(frame*0.15)*5;
+  ctx.fillStyle='#ffd23f'; ctx.font='bold 16px sans-serif'; ctx.textAlign='center';
+  ctx.fillText('▼',sx,sy);
+  ctx.fillStyle='rgba(255,255,255,0.85)'; ctx.font='12px "Noto Sans TC",sans-serif';
+  ctx.fillText('發球（Space 加速）',sx,sy-18);
+}
+function drawTitle(){
+  ctx.fillStyle='rgba(10,13,22,0.58)'; ctx.fillRect(0,0,W,H);
+  // 標題
+  ctx.textAlign='center';
+  ctx.font='900 64px "Noto Sans TC",sans-serif';
+  ctx.lineWidth=10; ctx.strokeStyle='rgba(8,10,18,0.85)'; ctx.lineJoin='round';
+  ctx.strokeText('飛 彈 排 球',W/2,128);
+  const tg=ctx.createLinearGradient(0,70,0,140);
+  tg.addColorStop(0,'#ffd23f'); tg.addColorStop(1,'#ff8a3c');
+  ctx.fillStyle=tg; ctx.fillText('飛 彈 排 球',W/2,128);
+  ctx.font='600 17px "Noto Sans TC",sans-serif';
+  ctx.fillStyle='#cfd8e8'; ctx.fillText('MISSILE VOLLEYBALL ・ 烏克蘭 vs 俄羅斯 ・ 可愛惡搞版',W/2,160);
+  // 大頭 VS
+  ctx.save(); ctx.translate(W/2-150,235); ctx.scale(2.1,2.1); drawHead(0,'normal',frame); ctx.restore();
+  ctx.save(); ctx.translate(W/2+150,235); ctx.scale(-2.1,2.1); drawHead(1,'normal',frame); ctx.restore();
+  ctx.font='italic 900 40px sans-serif'; ctx.fillStyle='#ffd23f';
+  ctx.strokeStyle='rgba(8,10,18,0.8)'; ctx.lineWidth=7;
+  ctx.strokeText('VS',W/2,250); ctx.fillText('VS',W/2,250);
+  drawMissile(W/2, 300, -0.5+Math.sin(frame*0.04)*0.12, 1.15, 0.7);
+  // 選單
+  const blink=0.62+Math.sin(frame*0.1)*0.32;
+  ctx.font='bold 18px "Noto Sans TC",sans-serif';
+  const bxs=[W/2-305,W/2-95,W/2+115];
+  const labels=['[1] 單人 vs 普丁','[2] 雙人同機','[3] 線上對戰'];
+  ctx.fillStyle='rgba(16,20,32,0.82)';
+  for(const bx of bxs){ rr(bx,348,190,44,12); ctx.fill(); }
+  ctx.strokeStyle='rgba(255,210,63,'+blink+')'; ctx.lineWidth=2;
+  for(const bx of bxs){ rr(bx,348,190,44,12); ctx.stroke(); }
+  ctx.fillStyle='#fff';
+  labels.forEach((s,i)=>ctx.fillText(s,bxs[i]+95,376));
+  ctx.font='13px "Noto Sans TC",sans-serif';
+  ctx.fillStyle='rgba(207,216,232,'+blink+')';
+  ctx.fillText('按 1 / 2 / 3 開始',W/2,418);
+  if(net.notice){
+    ctx.fillStyle='#ffb061'; ctx.font='13px "Noto Sans TC",sans-serif';
+    ctx.fillText('⚠ '+net.notice,W/2,444);
+  }
+}
+function drawOver(){
+  ctx.fillStyle='rgba(10,13,22,0.45)'; ctx.fillRect(0,0,W,H);
+  const name=game.winner===0?'澤倫斯基':'普丁';
+  ctx.textAlign='center';
+  ctx.fillStyle='rgba(16,20,32,0.85)'; rr(W/2-240,140,480,150,18); ctx.fill();
+  ctx.strokeStyle='rgba(255,210,63,0.7)'; ctx.lineWidth=2.5; rr(W/2-240,140,480,150,18); ctx.stroke();
+  ctx.font='900 44px "Noto Sans TC",sans-serif'; ctx.fillStyle='#ffd23f';
+  ctx.fillText('🏆 '+name+' 獲勝！',W/2,205);
+  ctx.font='bold 22px "Noto Sans TC",sans-serif'; ctx.fillStyle='#fff';
+  ctx.fillText(game.score[0]+' : '+game.score[1],W/2,242);
+  ctx.font='14px "Noto Sans TC",sans-serif'; ctx.fillStyle='#cfd8e8';
+  ctx.fillText(game.online?(net.mode==='host'?'R 再來一場　・　T 離開房間':'R 要求再戰　・　T 離開房間'):'R 再來一場　・　T 回標題',W/2,272);
+}
+function drawLobby(){
+  ctx.fillStyle='rgba(10,13,22,0.62)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center'; ctx.lineJoin='round';
+  ctx.font='900 42px "Noto Sans TC",sans-serif';
+  ctx.lineWidth=8; ctx.strokeStyle='rgba(8,10,18,0.85)';
+  ctx.strokeText('線上對戰',W/2,110);
+  ctx.fillStyle='#ffd23f'; ctx.fillText('線上對戰',W/2,110);
+  ctx.font='13px "Noto Sans TC",sans-serif'; ctx.fillStyle='#aab6cc';
+  ctx.fillText('房主＝澤倫斯基（左）・加入方＝普丁（右）・連到同一個 server 即可跨網路對戰',W/2,140);
+  const blink=0.6+Math.sin(frame*0.1)*0.35;
+
+  if(game.state==='lobby'){
+    ctx.fillStyle='rgba(16,20,32,0.85)';
+    rr(W/2-170,190,340,52,12); ctx.fill(); rr(W/2-170,256,340,52,12); ctx.fill();
+    ctx.strokeStyle='rgba(255,210,63,0.55)'; ctx.lineWidth=2;
+    rr(W/2-170,190,340,52,12); ctx.stroke(); rr(W/2-170,256,340,52,12); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='bold 20px "Noto Sans TC",sans-serif';
+    ctx.fillText('[C] 創建房間',W/2,223);
+    ctx.fillText('[J] 加入房間',W/2,289);
+    ctx.fillStyle='rgba(207,216,232,0.75)'; ctx.font='13px "Noto Sans TC",sans-serif';
+    ctx.fillText('Esc 返回標題',W/2,344);
+    if(net.notice){ ctx.fillStyle='#ffb061'; ctx.fillText('⚠ '+net.notice,W/2,382); }
+  }else if(game.state==='lobby-connecting'){
+    ctx.fillStyle='#fff'; ctx.font='bold 24px "Noto Sans TC",sans-serif';
+    ctx.fillText('連線中'+'.'.repeat(1+(frame>>4)%3),W/2,250);
+    ctx.fillStyle='rgba(207,216,232,0.75)'; ctx.font='13px "Noto Sans TC",sans-serif';
+    ctx.fillText('Esc 取消',W/2,300);
+  }else if(game.state==='lobby-wait'){
+    ctx.fillStyle='rgba(207,216,232,0.9)'; ctx.font='15px "Noto Sans TC",sans-serif';
+    ctx.fillText('你的房號',W/2,205);
+    ctx.fillStyle='rgba(16,20,32,0.9)'; rr(W/2-130,222,260,68,14); ctx.fill();
+    ctx.strokeStyle='#ffd23f'; ctx.lineWidth=2.5; rr(W/2-130,222,260,68,14); ctx.stroke();
+    ctx.fillStyle='#ffd23f'; ctx.font='900 44px ui-monospace,monospace';
+    ctx.fillText((net.room||'----').split('').join(' '),W/2,270);
+    ctx.fillStyle='rgba(255,255,255,'+blink+')'; ctx.font='15px "Noto Sans TC",sans-serif';
+    ctx.fillText('等待對手加入…',W/2,322);
+    ctx.fillStyle='rgba(207,216,232,0.85)'; ctx.font='13px "Noto Sans TC",sans-serif';
+    ctx.fillText('請朋友打開 http://'+(location.host||'<server>')+'　→ 按 3 → J → 輸入房號',W/2,352);
+    ctx.fillText('Esc 取消',W/2,380);
+  }else if(game.state==='lobby-code'){
+    ctx.fillStyle='rgba(207,216,232,0.9)'; ctx.font='15px "Noto Sans TC",sans-serif';
+    ctx.fillText('輸入 4 碼房號',W/2,205);
+    ctx.fillStyle='rgba(16,20,32,0.9)'; rr(W/2-130,222,260,68,14); ctx.fill();
+    ctx.strokeStyle='rgba(255,210,63,0.85)'; ctx.lineWidth=2.5; rr(W/2-130,222,260,68,14); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='900 44px ui-monospace,monospace';
+    const shown=net.codeInput+(((frame>>4)%2===0&&net.codeInput.length<4)?'_':'');
+    ctx.fillText(shown.split('').join(' '),W/2,270);
+    ctx.fillStyle='rgba(207,216,232,0.85)'; ctx.font='13px "Noto Sans TC",sans-serif';
+    ctx.fillText('Enter 加入　・　Backspace 刪除　・　Esc 返回',W/2,330);
+    if(net.notice){ ctx.fillStyle='#ffb061'; ctx.fillText('⚠ '+net.notice,W/2,366); }
+  }
+}
+function render(){
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(shake>0.4){ ctx.translate((Math.random()-0.5)*shake,(Math.random()-0.5)*shake); }
+  shake*=0.86;
+
+  CITIES[game.bg].draw(frame);
+  drawCourt();
+  drawParticles('back');
+  drawPlayer(P1); drawPlayer(P2);
+  drawNet();
+  drawBall();
+  drawParticles('front');
+
+  if(game.flash>0.02){ ctx.fillStyle='rgba(255,244,220,'+game.flash+')'; ctx.fillRect(-20,-20,W+40,H+40); game.flash*=0.85; }
+
+  if(game.state==='title') drawTitle();
+  else if(game.state.startsWith('lobby')) drawLobby();
+  else{
+    drawHUD();
+    if(game.state==='serve') drawServeHint();
+    if(game.state==='over') drawOver();
+    if(paused){
+      ctx.fillStyle='rgba(10,13,22,0.55)'; ctx.fillRect(0,0,W,H);
+      ctx.textAlign='center'; ctx.fillStyle='#fff';
+      ctx.font='bold 34px "Noto Sans TC",sans-serif';
+      ctx.fillText('暫停 PAUSED',W/2,H/2-6);
+      ctx.font='14px "Noto Sans TC",sans-serif'; ctx.fillStyle='#cfd8e8';
+      ctx.fillText('按 P 繼續',W/2,H/2+28);
+    }
+  }
+  ctx.restore();
+}
+
+/* ---------------- 主迴圈（固定 60fps 物理） ---------------- */
+let last=0, acc=0;
+function loop(t){
+  acc+=Math.min(50,t-last); last=t;
+  while(acc>=16.666){ step(); acc-=16.666; }
+  render();
+  requestAnimationFrame(loop);
+}
+resetRound();
+game.server=0;
+requestAnimationFrame(t=>{ last=t; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>

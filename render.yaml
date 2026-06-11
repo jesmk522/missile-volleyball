@@ -1,0 +1,9 @@
+# Render.com 一鍵部署設定（免費方案）
+# 用法：repo push 上 GitHub 後，Render Dashboard → New → Blueprint → 選這個 repo
+services:
+  - type: web
+    name: missile-volleyball
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js

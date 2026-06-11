@@ -1,0 +1,13 @@
+{
+  "name": "missile-volleyball",
+  "version": "1.0.0",
+  "private": true,
+  "description": "飛彈排球：烏俄主題皮卡丘排球致敬作（單機 vs CPU + 線上對戰）",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test-relay.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
